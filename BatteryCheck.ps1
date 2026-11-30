@@ -354,6 +354,27 @@ if ($BatteryReportXml -like "$workDir*") {
         $timers = @((Invoke-Powercfg '/waketimers' 15 'powercfg /waketimers') -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
         $wakeConfig.Timers = @($timers | Where-Object { $_ -match '\\|\.exe|Task|taak' })
     } catch { Write-Warning "$_" }
+    # Extra wake-up evidence for the raw folder (for a closer look by support; not used in the verdict):
+    # available sleep states, the last wake source, and Windows' own power events with their wake reasons.
+    Write-Host 'Step: collecting wake-up events'
+    try { Invoke-Powercfg '/a' 15 'powercfg /a' | Set-Content (Join-Path $workDir 'sleepstates.txt') -Encoding UTF8 } catch { Write-Warning "$_" }
+    try { Invoke-Powercfg '/lastwake' 15 'powercfg /lastwake' | Set-Content (Join-Path $workDir 'lastwake.txt') -Encoding UTF8 } catch { Write-Warning "$_" }
+    try {
+        $since = (Get-Date).AddDays(-$Days)
+        $job = Start-Job -ScriptBlock {
+            param($since)
+            # Kernel-Power: 42 sleep, 107 resume, 506/507 enter/exit modern standby (with reason), 41 unexpected power loss
+            # Power-Troubleshooter 1: woke up, with the wake source
+            Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power', 'Microsoft-Windows-Power-Troubleshooter'; StartTime = $since } -MaxEvents 5000 -ErrorAction Stop |
+                ForEach-Object { [pscustomobject]@{ Time = $_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); Provider = $_.ProviderName -replace '^Microsoft-Windows-', ''; Id = $_.Id
+                                                    Data = (@($_.Properties | ForEach-Object { "$($_.Value)" }) -join ' | '); Message = ("$($_.Message)" -split "`r?`n")[0] } }
+        } -ArgumentList $since
+        if (Wait-Job $job -Timeout 60) {
+            $ev = @(Receive-Job $job -ErrorAction SilentlyContinue)
+            if ($ev.Count) { $ev | Sort-Object Time | Export-Csv (Join-Path $workDir 'power-events.csv') -NoTypeInformation -Encoding UTF8 }
+        } else { Write-Warning 'Reading the power events took too long and was skipped.' }
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+    } catch { Write-Warning "Could not read the power events: $_" }
 }
 
 if ($wakeConfig.ArmedDevices.Count -gt 0) {
@@ -1069,7 +1090,7 @@ $resultId = "BatteryCheck-$safeName-$stamp"
 $rawDirFinal = $(if ($BatteryReportXml -like "$workDir*") { Split-Path $workDir -Leaf } else { Split-Path (Split-Path (Resolve-Path $BatteryReportXml).Path -Parent) -Leaf })
 
 $result = [ordered]@{
-    Tool        = 'BatteryCheck 1.1'
+    Tool        = 'BatteryCheck ' + $(if ($env:BATTERYCHECK_VERSION) { $env:BATTERYCHECK_VERSION } else { 'script' })
     Id          = $resultId
     CreatedAt   = (Get-Date).ToString('s')
     Color       = $color

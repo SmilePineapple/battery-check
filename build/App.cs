@@ -30,8 +30,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Battery Check")]
 [assembly: AssemblyDescription("Battery health check and dashboard")]
 [assembly: AssemblyProduct("Battery Check")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyFileVersion("1.4.1.0")]
 
 namespace BatteryCheck
 {
@@ -185,6 +185,7 @@ namespace BatteryCheck
             if (line.Contains("Analysing sleep study")) return "Analysing the sleep study…";
             if (line.StartsWith("Step: analysing battery report")) return "Analysing the battery report…";
             if (line.StartsWith("Step: reading system information")) return "Reading system information…";
+            if (line.StartsWith("Step: collecting wake-up events")) return "Collecting wake-up events…";
             if (line.StartsWith("Step: writing report")) return "Writing the report…";
             return null;
         }
@@ -249,6 +250,7 @@ namespace BatteryCheck
                 ProcessStartInfo psi = new ProcessStartInfo(PowerShellPath(), cmd.ToString());
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
+                psi.EnvironmentVariables["BATTERYCHECK_VERSION"] = Updater.Current.ToString();   // recorded in each result
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
                 using (System.Threading.ManualResetEvent outDone = new System.Threading.ManualResetEvent(false))
