@@ -30,8 +30,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Battery Check")]
 [assembly: AssemblyDescription("Battery health check and dashboard")]
 [assembly: AssemblyProduct("Battery Check")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace BatteryCheck
 {
@@ -110,6 +110,11 @@ namespace BatteryCheck
             string target = Path.Combine(dir, "BatteryCheck.ps1");
             Directory.CreateDirectory(dir);
             if (!File.Exists(target) || new FileInfo(target).Length != data.Length) File.WriteAllBytes(target, data);
+            // The logo goes next to the script, so the HTML report can include it
+            string logo = Path.Combine(dir, "jabbla-logo.png");
+            if (!File.Exists(logo))
+                using (Stream ls = asm.GetManifestResourceStream("jabbla-logo.png"))
+                    if (ls != null) using (FileStream fs = File.Create(logo)) ls.CopyTo(fs);
             try
             {
                 foreach (string old in Directory.GetDirectories(root))
@@ -1142,6 +1147,13 @@ namespace BatteryCheck
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape && detailView != null) ShowList(); };
         }
 
+        static readonly Image Logo = LoadLogo();
+        static Image LoadLogo()
+        {
+            try { Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("jabbla-logo.png"); return s == null ? null : Image.FromStream(s); }
+            catch { return null; }
+        }
+
         // ---------- header ----------
         Control BuildHeader()
         {
@@ -1149,16 +1161,26 @@ namespace BatteryCheck
             h.Paint += (s, e) =>
             {
                 using (Pen p = new Pen(Theme.Line)) e.Graphics.DrawLine(p, 0, h.Height - 1, h.Width, h.Height - 1);
-                // battery glyph
-                Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-                int x = Theme.Px(22), y = Theme.Px(24);
-                using (Pen p = new Pen(Theme.Text, Theme.Px(2)))
-                using (GraphicsPath gp = Theme.Round(new RectangleF(x, y, Theme.Px(24), Theme.Px(16)), Theme.Px(3))) g.DrawPath(p, gp);
-                using (SolidBrush b = new SolidBrush(Theme.Text)) g.FillRectangle(b, x + Theme.Px(25), y + Theme.Px(5), Theme.Px(3), Theme.Px(6));
-                using (SolidBrush b = new SolidBrush(Theme.Green)) g.FillRectangle(b, x + Theme.Px(4), y + Theme.Px(4), Theme.Px(11), Theme.Px(8));
+                // Jabbla logo, a thin divider, then the tool name (falls back to a battery glyph if the logo is missing)
+                Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                if (Logo != null)
+                {
+                    int lh = Theme.Px(30), lw = (int)Math.Round(lh * Logo.Width / (double)Logo.Height);
+                    g.DrawImage(Logo, new Rectangle(Theme.Px(22), (h.Height - lh) / 2, lw, lh));
+                    using (Pen p = new Pen(Theme.Line)) g.DrawLine(p, Theme.Px(22) + lw + Theme.Px(16), Theme.Px(18), Theme.Px(22) + lw + Theme.Px(16), h.Height - Theme.Px(18));
+                }
+                else
+                {
+                    int x = Theme.Px(22), y = Theme.Px(24);
+                    using (Pen p = new Pen(Theme.Text, Theme.Px(2)))
+                    using (GraphicsPath gp = Theme.Round(new RectangleF(x, y, Theme.Px(24), Theme.Px(16)), Theme.Px(3))) g.DrawPath(p, gp);
+                    using (SolidBrush b = new SolidBrush(Theme.Text)) g.FillRectangle(b, x + Theme.Px(25), y + Theme.Px(5), Theme.Px(3), Theme.Px(6));
+                    using (SolidBrush b = new SolidBrush(Theme.Green)) g.FillRectangle(b, x + Theme.Px(4), y + Theme.Px(4), Theme.Px(11), Theme.Px(8));
+                }
             };
             Label title = UI.Label("Battery Check", Theme.Head(17f), Theme.Text);
-            title.Location = new Point(Theme.Px(56), Theme.Px(14));
+            int titleX = Logo != null ? Theme.Px(22) + (int)Math.Round(Theme.Px(30) * Logo.Width / (double)Logo.Height) + Theme.Px(32) : Theme.Px(56);
+            title.Location = new Point(titleX, Theme.Px(14));
             h.Controls.Add(title);
             adminLabel = UI.Label(Runner.IsAdmin() ? "Ready" : "Not running as administrator: the standby part of the test will ask for permission", Theme.F(8.5f), Theme.Muted);
             adminLabel.Location = new Point(title.Left + title.PreferredWidth + Theme.Px(18), Theme.Px(25));
@@ -1833,7 +1855,8 @@ namespace BatteryCheck
                 return t;
             }
             t.Controls.Add(new Tile(packs.Count > 1 ? "Battery health (" + packs.Count + " batteries)" : "Battery health", Theme.N(health, 1, "%"), healthSub, health.HasValue ? Theme.Health(health.Value) : Theme.Line), 0, 0);
-            t.Controls.Add(new Tile("Cycle count", Theme.N(cycles, 0), "", Color.Empty), 1, 0);
+            bool cycOk = !(J.Get(r.Data, "Battery.CyclesReliable") is bool) || (bool)J.Get(r.Data, "Battery.CyclesReliable");
+            t.Controls.Add(new Tile("Cycle count", Theme.N(cycles, 0), cycOk ? (cycles >= 800 ? "very high: may not deliver peak power" : "") : "not reliable (counter jumped)", cycOk ? (cycles >= 800 ? Theme.Orange : Color.Empty) : Theme.Grey), 1, 0);
             t.Controls.Add(new Tile("Use on battery", Theme.N(w, 1, " W"), Theme.Hours(J.Num(r.Data, "Consumption.ActiveHoursMeasured")) + " measured", Theme.Level(J.Str(r.Data, "Consumption.ActiveLevel"))), 2, 0);
             t.Controls.Add(new Tile("Standby drain", Theme.N(sb, 2, " %/h"), Theme.Hours(J.Num(r.Data, "Consumption.StandbyHoursMeasured")) + " measured", Theme.Level(J.Str(r.Data, "Consumption.StandbyLevel"))), 3, 0);
             double? nowH = J.Num(r.Data, "Runtime.NowAtObserved"), newH = J.Num(r.Data, "Runtime.NewAtObserved");

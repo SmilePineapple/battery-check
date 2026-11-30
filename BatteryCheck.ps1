@@ -444,18 +444,6 @@ if ($fullTotal -gt $designTotal * 1.05 -and $designTotal -gt 0) {
     Add-Finding 'ELEVATED' 'Battery' 'The full charge capacity is higher than the design capacity, so the battery gauge is probably miscalibrated. Do one full charge-discharge cycle and run the test again.'
 }
 
-if ($maxCycles -le 0) {
-    Add-Finding 'INFO' 'Battery' 'The battery does not report a cycle count, so the wear check against cycles is not possible.'
-} else {
-    if ($maxCycles -ge $Config.CycleVeryHigh) { Add-Finding 'ELEVATED' 'Battery' "The battery has done $maxCycles charge cycles. This is very high: most laptop packs are rated for 300-1000." }
-    elseif ($maxCycles -ge $Config.CycleHigh) { Add-Finding 'INFO' 'Battery' "The battery has done $maxCycles charge cycles. This is high, so wear is expected." }
-    $expectedHealth = [math]::Max(50.0, 100 - $maxCycles * $Config.ExpectedWearPerCycle)
-    if ($designTotal -gt 0 -and $healthPct -lt $expectedHealth - $Config.AbnormalWearMarginPct) {
-        $abnormalWear = $true
-        Add-Finding 'ELEVATED' 'Battery' ("This is more wear than expected for {0} cycles (a healthy pack would be around {1}). Possible causes are a gauge calibration error, heat damage, long storage at 100% or a defective cell. Recalibrate first, and check the warranty." -f $maxCycles, (Format-Pct $expectedHealth))
-    }
-}
-
 # Capacity history (weekly / daily entries)
 $history = @()
 foreach ($h in (Get-Nodes $br 'HistoryEntry')) {
@@ -491,11 +479,54 @@ if ($history.Count -ge 3) {
     }
 }
 
+# Cycle count. First check it is believable: a counter that jumps by hundreds of cycles faster than anyone could
+# charge (more than 5 a day) has been reset or corrupted, and must not drive any conclusion.
+$cyclesReliable = $true
+$cycleJumpTxt = ''
+$hcAll = @($history | Where-Object { $_.Cycles -gt 0 })
+for ($i = 1; $i -lt $hcAll.Count; $i++) {
+    $dc = $hcAll[$i].Cycles - $hcAll[$i - 1].Cycles
+    $dd = [math]::Max(1.0, ($hcAll[$i].Date - $hcAll[$i - 1].Date).TotalDays)
+    $stays = $hcAll[$i].Cycles -le $maxCycles + 5 -and $maxCycles -ge 0.9 * $hcAll[$i].Cycles   # a one-off spike that drops back is just a bad reading
+    if ($dc -ge 300 -and $dc / $dd -gt 5 -and $stays) {
+        $cyclesReliable = $false
+        $cycleJumpTxt = "it jumped from {0} to {1} between {2:MMM yyyy} and {3:MMM yyyy}, which would be about {4:N0} full charges a day" -f $hcAll[$i - 1].Cycles, $hcAll[$i].Cycles, $hcAll[$i - 1].Date, $hcAll[$i].Date, ($dc / $dd)
+        $after = $hcAll[-1].Cycles - $hcAll[$i].Cycles; $afterMo = ($hcAll[-1].Date - $hcAll[$i].Date).TotalDays / 30.44
+        if ($afterMo -ge 1) { $cycleJumpTxt += (", and it has gone up by only {0} in the {1:N0} months since" -f $after, $afterMo) }
+        break
+    }
+}
+if ($maxCycles -le 0) {
+    Add-Finding 'INFO' 'Battery' 'The battery does not report a cycle count, so the wear check against cycles is not possible.'
+} elseif (-not $cyclesReliable) {
+    Add-Finding 'ELEVATED' 'Battery' ("The cycle count ({0}) is not reliable: {1}. The battery's counter has most likely been reset or corrupted, for example by a firmware update. Ignore the cycle count and go by the capacity ({2}) instead." -f $maxCycles, $cycleJumpTxt, (Format-Pct $healthPct))
+} else {
+    if ($maxCycles -ge $Config.CycleVeryHigh) {
+        Add-Finding 'ELEVATED' 'Battery' "The battery has done $maxCycles charge cycles. This is very high: most laptop packs are rated for 300-1000. Even when the capacity still looks good, a pack this heavily used has a higher internal resistance, so it may not deliver peak power: the laptop can switch off suddenly under heavy load or at 10-30% charge, slow down on battery, or show a charge level that jumps. If the customer reports any of this, replace the battery."
+    }
+    elseif ($maxCycles -ge $Config.CycleHigh) { Add-Finding 'INFO' 'Battery' "The battery has done $maxCycles charge cycles. This is high, so wear is expected." }
+    $expectedHealth = [math]::Max(50.0, 100 - $maxCycles * $Config.ExpectedWearPerCycle)
+    if ($designTotal -gt 0 -and $healthPct -lt $expectedHealth - $Config.AbnormalWearMarginPct) {
+        $abnormalWear = $true
+        Add-Finding 'ELEVATED' 'Battery' ("This is more wear than expected for {0} cycles (a healthy pack would be around {1}). Possible causes are a gauge calibration error, heat damage, long storage at 100% or a defective cell. Recalibrate first, and check the warranty." -f $maxCycles, (Format-Pct $expectedHealth))
+    }
+}
+
+# Unexpected shutdowns (Kernel-Power 41) from the power events a live test saves next to the battery report
+$suddenOff = 0
+$evFile = Join-Path (Split-Path $BatteryReportXml -Parent) 'power-events.csv'
+if (Test-Path $evFile) {
+    try { $suddenOff = @(Import-Csv $evFile | Where-Object { $_.Provider -eq 'Kernel-Power' -and $_.Id -eq '41' }).Count } catch {}
+    if ($suddenOff -gt 0) {
+        Add-Finding $(if ($cyclesReliable -and $maxCycles -ge $Config.CycleVeryHigh) { 'ELEVATED' } else { 'INFO' }) 'Battery' ("Windows recorded {0} unexpected shutdown(s) in this period (the laptop lost power without shutting down properly). With a heavily used battery this can mean it cannot deliver peak power. It can also come from holding the power button or a crash." -f $suddenOff)
+    }
+}
+
 # Too little wear for the use: a pack that reports ~100% after hundreds of cycles has a gauge that is not calibrated.
 # Its real capacity is then lower, and the charge level falls faster than the gauge expects, which makes the
 # measured power use look too high as well. Such a battery cannot be judged until it has been calibrated.
 $gaugeSuspect = $false
-if ($designTotal -gt 0 -and $maxCycles -gt 0) {
+if ($designTotal -gt 0 -and $maxCycles -gt 0 -and $cyclesReliable) {
     $flatTxt = ''
     $hc = @($history | Where-Object { $_.Cycles -gt 0 -and $_.Cycles -le $maxCycles })   # skip glitched cycle values
     if ($hc.Count -ge 3) {
@@ -1004,6 +1035,10 @@ if ($gaugeSuspect) {
     }
 }
 
+if ($cyclesReliable -and $maxCycles -ge $Config.CycleVeryHigh -and $batteryLevel -in 'OK', 'FAIR' -and -not $gaugeSuspect) {
+    $summary += " Note: the battery has done $maxCycles charge cycles. Its capacity is still fine, but it may not deliver peak power: if the laptop switches off suddenly under load or at 10-30% charge, replace the battery."
+}
+
 if ($abnormalWear -and $batteryLevel -ne 'REPLACE') {
     $summary += ' Note: the battery is wearing faster than normal for its cycle count. Recalibrate it and check the warranty.'
 }
@@ -1041,7 +1076,9 @@ function Get-ShortFinding($f) {
         if ($t -like 'The full charge capacity is higher*') { return 'Battery gauge needs calibrating.' }
         if ($t -like 'This is more wear than expected*') { return 'Battery has worn faster than normal: check the warranty.' }
         if ($t -like 'Capacity dropped suddenly*') { return 'Battery capacity dropped suddenly: possible cell fault.' }
-        if ($t -like 'The battery has done*' -and $l -ne 'INFO') { return "Battery has done a lot of charge cycles ($maxCycles)." }
+        if ($t -like 'The battery has done*' -and $l -ne 'INFO') { return "Battery has done a lot of charge cycles ($maxCycles): it may switch off suddenly under heavy load." }
+        if ($t -like 'The cycle count * is not reliable*') { return "The battery's cycle count ($maxCycles) is wrong: go by the capacity instead." }
+        if ($t -like 'Windows recorded * unexpected shutdown*' -and $l -ne 'INFO') { return "The laptop switched off unexpectedly $suddenOff time(s)." }
         return $null
     }
     if ($l -notin 'HIGH', 'ELEVATED') { return $null }
@@ -1102,7 +1139,7 @@ $result = [ordered]@{
     BatteryLevel= $(if ($gaugeSuspect) { 'UNKNOWN' } else { $batteryLevel })
     PowerLevel  = $powerLevel
     System      = $system
-    Battery     = [ordered]@{ DesignmWh = $designTotal; FullChargemWh = $fullTotal; HealthPct = [math]::Round($healthPct, 1); WearPct = [math]::Round($wearPct, 1); Cycles = $maxCycles; Packs = $batteries; TrendPctPerMonth = $trendPerMonth
+    Battery     = [ordered]@{ DesignmWh = $designTotal; FullChargemWh = $fullTotal; HealthPct = [math]::Round($healthPct, 1); WearPct = [math]::Round($wearPct, 1); Cycles = $maxCycles; CyclesReliable = $cyclesReliable; Packs = $batteries; TrendPctPerMonth = $trendPerMonth
                     History = @($history | ForEach-Object { [ordered]@{ Date = $_.Date.ToString('yyyy-MM-dd'); HealthPct = [math]::Round($_.HealthPct, 1); Cycles = $_.Cycles } }) }
     Consumption = [ordered]@{ ActiveAvgW = $activeW; ActiveHoursMeasured = $activeHours; StandbyPctPerHour = $standbyPctH; StandbymW = $standbyMW; StandbyHoursMeasured = $standbyHours; ActiveLevel = $activeLevel; StandbyLevel = $standbyLevel
                     Sessions = @(@($active) + @($standby) | Sort-Object Start -Descending | ForEach-Object { [ordered]@{ Start = $_.Start; Type = $_.Type; Hours = $_.Hours; mWh = $_.mWh; W = $_.W; PctPerHour = $_.PctPerHour } }) }
@@ -1159,7 +1196,7 @@ $css = @'
 /* Jabbla house style: cream, beige, deep teal, gold accent, square corners, Renner* headings */
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
 .wrap{max-width:960px;margin:0 auto;padding:24px 16px 48px}
-h1,h2,.verdict .v,.kpi .n{font-family:"Renner*","Century Gothic","Segoe UI",sans-serif;font-weight:400;color:var(--text)}h1{font-size:26px;margin:0 0 4px}h2{font-size:19px;margin:0 0 12px}.muted{color:var(--muted)}
+.brand{display:flex;align-items:center;gap:18px;margin-bottom:4px}.brand .logo{height:34px}.brand h1{margin:0;padding-left:18px;border-left:1px solid var(--line)}h1,h2,.verdict .v,.kpi .n{font-family:"Renner*","Century Gothic","Segoe UI",sans-serif;font-weight:400;color:var(--text)}h1{font-size:26px;margin:0 0 4px}h2{font-size:19px;margin:0 0 12px}.muted{color:var(--muted)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:0;padding:18px 20px;margin-top:16px}
 .verdict{border-left:8px solid var(--grey)}.verdict.red{border-color:var(--bad)}.verdict.orange{border-color:var(--warn)}.verdict.blue{border-color:var(--info)}.verdict.green{border-color:var(--ok)}
 .verdict .v{font-size:28px;letter-spacing:.3px}.verdict.red .v{color:var(--bad)}.verdict.orange .v{color:var(--warn)}.verdict.blue .v{color:var(--info)}.verdict.green .v{color:var(--ok)}
@@ -1180,7 +1217,11 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,t
 @media print{body{background:#fff}.card{break-inside:avoid;border-color:#ccc}.wrap{padding:0}}
 '@
 [void]$sb.Append("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Battery Check - $(Enc $system.Model)</title><style>$css</style></head><body><div class='wrap'>")
-[void]$sb.Append("<h1>Battery Health Check</h1><div class='muted'>$(Enc $system.Manufacturer) $(Enc $system.Model) &middot; $(Enc $system.Computer) &middot; report from $(Enc $system.ReportTime) &middot; $(Enc $result.Mode)</div>")
+$logoTag = ''
+foreach ($lp in @((Join-Path (Split-Path $scriptPath -Parent) 'jabbla-logo.png'), (Join-Path (Split-Path $scriptPath -Parent) 'build\jabbla-logo.png'))) {
+    if (Test-Path $lp) { $logoTag = "<img class='logo' alt='Jabbla' src='data:image/png;base64,$([Convert]::ToBase64String([IO.File]::ReadAllBytes($lp)))'>"; break }
+}
+[void]$sb.Append("<div class='brand'>$logoTag<h1>Battery Health Check</h1></div><div class='muted'>$(Enc $system.Manufacturer) $(Enc $system.Model) &middot; $(Enc $system.Computer) &middot; report from $(Enc $system.ReportTime) &middot; $(Enc $result.Mode)</div>")
 $metaBits = @(); if ($meta.Ticket) { $metaBits += "Ticket <b>$(Enc $meta.Ticket)</b>" }; if ($meta.Customer) { $metaBits += "Customer <b>$(Enc $meta.Customer)</b>" }; if ($meta.Technician) { $metaBits += "Technician <b>$(Enc $meta.Technician)</b>" }
 if ($metaBits.Count) { [void]$sb.Append("<div class='muted' style='margin-top:4px'>$($metaBits -join ' &middot; ')</div>") }
 

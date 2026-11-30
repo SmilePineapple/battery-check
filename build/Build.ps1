@@ -61,7 +61,7 @@ $fw = Split-Path $csc -Parent
 $refs = 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll' | ForEach-Object { "/reference:`"$(Join-Path $fw $_)`"" }
 $cscArgs = @('/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', "/out:`"$out`"",
              "/win32icon:`"$ico`"", "/win32manifest:`"$manifest`"",
-             "/resource:`"$(Join-Path $root 'BatteryCheck.ps1')`",BatteryCheck.ps1", "/resource:`"$(Join-Path $here 'fonts\Renner.ttf')`",Renner.ttf") + $refs + @("`"$(Join-Path $here 'App.cs')`"")
+             "/resource:`"$(Join-Path $root 'BatteryCheck.ps1')`",BatteryCheck.ps1", "/resource:`"$(Join-Path $here 'fonts\Renner.ttf')`",Renner.ttf", "/resource:`"$(Join-Path $here 'jabbla-logo.png')`",jabbla-logo.png") + $refs + @("`"$(Join-Path $here 'App.cs')`"")
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }
 Write-Host ("Built {0} ({1:N0} KB)" -f $out, ((Get-Item $out).Length / 1KB)) -ForegroundColor Green
