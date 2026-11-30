@@ -30,8 +30,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Battery Check")]
 [assembly: AssemblyDescription("Battery health check and dashboard")]
 [assembly: AssemblyProduct("Battery Check")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.5.1.0")]
+[assembly: AssemblyFileVersion("1.5.1.0")]
 
 namespace BatteryCheck
 {
@@ -111,14 +111,27 @@ namespace BatteryCheck
             Directory.CreateDirectory(dir);
             if (!File.Exists(target) || new FileInfo(target).Length != data.Length) File.WriteAllBytes(target, data);
             // The logo goes next to the script, so the HTML report can include it
-            string logo = Path.Combine(dir, "jabbla-logo.png");
-            if (!File.Exists(logo))
-                using (Stream ls = asm.GetManifestResourceStream("jabbla-logo.png"))
-                    if (ls != null) using (FileStream fs = File.Create(logo)) ls.CopyTo(fs);
+            // Never fatal: without it the report simply has no logo.
             try
             {
+                string logo = Path.Combine(dir, "jabbla-logo.png");
+                if (!File.Exists(logo))
+                    using (Stream ls = asm.GetManifestResourceStream("jabbla-logo.png"))
+                        if (ls != null)
+                        {
+                            MemoryStream lm = new MemoryStream(); ls.CopyTo(lm);
+                            string tmp = logo + "." + Process.GetCurrentProcess().Id + ".tmp";
+                            File.WriteAllBytes(tmp, lm.ToArray());
+                            try { File.Move(tmp, logo); } catch { try { File.Delete(tmp); } catch { } }   // another copy may have written it first
+                        }
+            }
+            catch { }
+            try
+            {
+                // Remove folders of older versions, but not ones touched in the last minutes (another copy may be using them)
                 foreach (string old in Directory.GetDirectories(root))
-                    if (!string.Equals(Path.GetFileName(old), hash, StringComparison.OrdinalIgnoreCase)) Directory.Delete(old, true);
+                    if (!string.Equals(Path.GetFileName(old), hash, StringComparison.OrdinalIgnoreCase) && Directory.GetLastWriteTime(old) < DateTime.Now.AddMinutes(-10))
+                        Directory.Delete(old, true);
             }
             catch { }
             return dir;

@@ -1219,7 +1219,7 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,t
 [void]$sb.Append("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Battery Check - $(Enc $system.Model)</title><style>$css</style></head><body><div class='wrap'>")
 $logoTag = ''
 foreach ($lp in @((Join-Path (Split-Path $scriptPath -Parent) 'jabbla-logo.png'), (Join-Path (Split-Path $scriptPath -Parent) 'build\jabbla-logo.png'))) {
-    if (Test-Path $lp) { $logoTag = "<img class='logo' alt='Jabbla' src='data:image/png;base64,$([Convert]::ToBase64String([IO.File]::ReadAllBytes($lp)))'>"; break }
+    try { if (Test-Path $lp -PathType Leaf) { $logoTag = "<img class='logo' alt='Jabbla' src='data:image/png;base64,$([Convert]::ToBase64String([IO.File]::ReadAllBytes($lp)))'>"; break } } catch {}   # no logo is fine
 }
 [void]$sb.Append("<div class='brand'>$logoTag<h1>Battery Health Check</h1></div><div class='muted'>$(Enc $system.Manufacturer) $(Enc $system.Model) &middot; $(Enc $system.Computer) &middot; report from $(Enc $system.ReportTime) &middot; $(Enc $result.Mode)</div>")
 $metaBits = @(); if ($meta.Ticket) { $metaBits += "Ticket <b>$(Enc $meta.Ticket)</b>" }; if ($meta.Customer) { $metaBits += "Customer <b>$(Enc $meta.Customer)</b>" }; if ($meta.Technician) { $metaBits += "Technician <b>$(Enc $meta.Technician)</b>" }
