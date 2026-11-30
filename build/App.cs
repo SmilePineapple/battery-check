@@ -30,8 +30,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Battery Check")]
 [assembly: AssemblyDescription("Battery health check and dashboard")]
 [assembly: AssemblyProduct("Battery Check")]
-[assembly: AssemblyVersion("1.5.1.0")]
-[assembly: AssemblyFileVersion("1.5.1.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace BatteryCheck
 {
