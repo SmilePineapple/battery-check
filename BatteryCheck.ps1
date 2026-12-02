@@ -980,6 +980,12 @@ if ($selfWakePattern) {
         $hibTxt = $(if ($hibDcSec -eq 0 -or $hibDcSec -ge 0x7fffffff) { 'never (or left to Windows)' } elseif ($hibDcSec -ge 172800) { '{0:N0} days' -f ($hibDcSec / 86400) } else { Format-Hours ($hibDcSec / 3600) })
         $matchTxt = ($matchTxt -replace " Test whether hibernate works:.*$", '') + " 'Hibernate after' on battery is set to $hibTxt. Set it to 3 hours (in an admin command prompt: powercfg /change hibernate-timeout-dc 180), so the laptop hibernates after 3 hours of standby and stops waking up; then test again. If it still keeps waking up, install the latest Windows and firmware (UEFI) updates."
     }
+    elseif ($hibDcSec -gt 0 -and $gapMin -and $hibDcSec / 60 -ge 0.75 * $gapMin -and $matchTxt -match "drain budget|Drain Budget") {
+        # Already a short setting, but the wake-ups come sooner, and each one seems to restart the countdown
+        $sugMin = $(if ($gapMin -ge 45) { 30 } else { [math]::Max(15, [math]::Floor($gapMin / 2 / 5) * 5) })
+        $fmtMin = { param($m) if ($m -lt 60) { '{0:N0} minutes' -f $m } else { Format-Hours ($m / 60) } }
+        $matchTxt = ($matchTxt -replace " Test whether hibernate works:.*$", '') + " 'Hibernate after' on battery is set to $(& $fmtMin ($hibDcSec / 60)), but the wake-ups come about every $(& $fmtMin $gapMin), so it never stays asleep long enough to hibernate. Set it shorter than that gap, to $sugMin minutes (in an admin command prompt: powercfg /change hibernate-timeout-dc $sugMin), and test again. If it still keeps waking up, something is blocking hibernate: install the latest Windows and firmware (UEFI) updates."
+    }
     if ($evWakes -and $evWakes.CriticalHibernate.Count) {
         $matchTxt += " Hibernate itself works: on {0} the battery reached critical level and Windows hibernated the laptop." -f $evWakes.CriticalHibernate[-1].ToString('d MMM HH:mm', $inv)
     }
