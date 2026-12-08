@@ -288,7 +288,18 @@ function Find-EventWakes([string]$csv) {
     # Battery ran down to critical (Kernel-Power 524) and Windows hibernated it: proof that hibernate itself works
     $crit = @($ev | Where-Object { $_.Provider -eq 'Kernel-Power' -and $_.Id -eq '524' } | ForEach-Object { [datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $inv) })
     $critHib = @(foreach ($c in $crit) { if (@($tr | Where-Object { $_.To -eq '3' -and $_.Time -ge $c -and ($_.Time - $c).TotalMinutes -le 10 }).Count) { $c } })
-    return [pscustomobject]@{ Wakes = $wakes; CriticalHibernate = $critHib }
+    # Windows hibernated the laptop on its own after a while in standby, on battery (not critical battery, not the user)
+    $idleHib = @(for ($i = 0; $i -lt $tr.Count; $i++) {
+        $x = $tr[$i]
+        if ($x.From -ne '2' -or $x.To -ne '3' -or (& $onAc $x.Time)) { continue }
+        if (@($crit | Where-Object { $x.Time -ge $_ -and ($x.Time - $_).TotalMinutes -le 10 }).Count) { continue }
+        $in = @($tr | Select-Object -First $i | Where-Object { $_.To -eq '2' } | Select-Object -Last 1)
+        if (-not $in.Count -or ($x.Time - $in[0].Time).TotalMinutes -lt 10) { continue }
+        $out = @($tr | Select-Object -Skip ($i + 1) | Where-Object { $_.From -eq '3' } | Select-Object -First 1)
+        [pscustomobject]@{ Time = $x.Time; Minutes = ($x.Time - $in[0].Time).TotalMinutes; Pct = $(if ($x.Full -gt 0) { 100.0 * $x.Cap / $x.Full } else { $null })
+                           Until = $(if ($out.Count) { $out[0].Time } else { $null }); UntilPct = $(if ($out.Count -and $out[0].Full -gt 0) { 100.0 * $out[0].Cap / $out[0].Full } else { $null }) }
+    })
+    return [pscustomobject]@{ Wakes = $wakes; CriticalHibernate = $critHib; IdleHibernate = $idleHib }
 }
 # Self-wakes only count when there are many: at least 4 on one day and 5 in total (a user may check the laptop briefly now and then)
 function Test-SelfWakePattern($wakes) {
@@ -617,6 +628,13 @@ if (Test-Path $evFile) {
     if ($evWakes -and -not $selfWakePattern -and (Test-SelfWakePattern $evWakes.Wakes)) {
         $selfWakes = @($evWakes.Wakes); $selfWakePattern = $true; $selfWakeSource = "Windows' power event log"
     }
+}
+# Has the loop stopped? After the last self-wake, Windows hibernated the laptop on its own from standby
+$loopStopped = $null
+if ($selfWakePattern -and $evWakes -and $evWakes.IdleHibernate.Count) {
+    $lastWake = @(@($selfWakes) + @($evWakes.Wakes) | Sort-Object Time)[-1].Time
+    $h = @($evWakes.IdleHibernate | Where-Object { $_.Time -gt $lastWake })
+    if ($h.Count) { $loopStopped = $h[0] }
 }
 # 'Hibernate after' on battery, in seconds (0 = never): from the live test, else from the sleep study
 $hibDcSec = $null
@@ -986,7 +1004,19 @@ if ($selfWakePattern) {
         $fmtMin = { param($m) if ($m -lt 60) { '{0:N0} minutes' -f $m } else { Format-Hours ($m / 60) } }
         $matchTxt = ($matchTxt -replace " Test whether hibernate works:.*$", '') + " 'Hibernate after' on battery is set to $(& $fmtMin ($hibDcSec / 60)), but the wake-ups come about every $(& $fmtMin $gapMin), so it never stays asleep long enough to hibernate. Set it shorter than that gap, to $sugMin minutes (in an admin command prompt: powercfg /change hibernate-timeout-dc $sugMin), and test again. If it still keeps waking up, something is blocking hibernate: install the latest Windows and firmware (UEFI) updates."
     }
-    if ($evWakes -and $evWakes.CriticalHibernate.Count) {
+    if ($loopStopped) {
+        # Fixed: drop the advice, say what happened instead
+        $matchTxt = $matchTxt -replace " Test whether hibernate works:.*$", '' -replace " 'Hibernate after' on battery is set to.*$", ''
+        $offTxt = $(if ($loopStopped.Until) {
+                        $offH = ($loopStopped.Until - $loopStopped.Time).TotalHours
+                        $durTxt = $(if ($offH -ge 48) { '{0:N1} days' -f ($offH / 24) } else { Format-Hours $offH })
+                        $lost = $(if ($loopStopped.Pct -ne $null -and $loopStopped.UntilPct -ne $null) { ' and lost only {0:N0}% of its charge in {1}' -f [math]::Max(0, $loopStopped.Pct - $loopStopped.UntilPct), $durTxt } else { '' })
+                        " It stayed off until {0}{1}." -f $loopStopped.Until.ToString('d MMM HH:mm', $inv), $lost }
+                    else { ' It was still off when the events were saved.' })
+        $setTxt = $(if ($hibDcSec -gt 0 -and $hibDcSec -le 86400) { " ('Hibernate after' on battery is now $(if ($hibDcSec -lt 3600) { '{0:N0} minutes' -f ($hibDcSec / 60) } else { Format-Hours ($hibDcSec / 3600) }))" } else { '' })
+        $matchTxt += " The wake-ups have stopped: on {0}, after about {1:N0} minutes in standby, Windows hibernated the laptop as it should{2}.{3} There have been no self-wakes since. If this holds, the problem is fixed." -f $loopStopped.Time.ToString('d MMM HH:mm', $inv), $loopStopped.Minutes, $setTxt, $offTxt
+    }
+    elseif ($evWakes -and $evWakes.CriticalHibernate.Count) {
         $matchTxt += " Hibernate itself works: on {0} the battery reached critical level and Windows hibernated the laptop." -f $evWakes.CriticalHibernate[-1].ToString('d MMM HH:mm', $inv)
     }
     $causeTxt = $(if ($matchTxt) { $matchTxt }
@@ -995,7 +1025,7 @@ if ($selfWakePattern) {
                   else { " Usual causes are a network adapter, USB or Bluetooth device allowed to wake the laptop, wake timers, or an app or driver." })
     $everyTxt = $(if ($gapMin) { "about every $(Format-Hours ($gapMin / 60)), " } else { '' })
     $nightTxt = $(if ($night -gt 0) { "also at night, " } else { '' })
-    Add-Finding 'ELEVATED' 'Wake-ups' ("{8} shows the laptop waking itself up from standby {0} times on battery between {1} and {2}: {3}{4}for about {5:N0} minutes each time, then back to sleep.{6} This is a software or settings problem, not a battery problem.{7}" -f $selfWakes.Count, $first.Time.ToString('d MMM', $inv), $last.Time.ToString('d MMM', $inv), $everyTxt, $nightTxt, $avgMin, $runTxt, $causeTxt, $selfWakeSource)
+    Add-Finding $(if ($loopStopped) { 'OK' } else { 'ELEVATED' }) 'Wake-ups' ("{8} shows the laptop waking itself up from standby {0} times on battery between {1} and {2}: {3}{4}for about {5:N0} minutes each time, then back to sleep.{6} This is a software or settings problem, not a battery problem.{7}" -f $selfWakes.Count, $first.Time.ToString('d MMM', $inv), $last.Time.ToString('d MMM', $inv), $everyTxt, $nightTxt, $avgMin, $runTxt, $causeTxt, $selfWakeSource)
     $selfWakeInfo = [ordered]@{ Count = $selfWakes.Count; First = $first.Time.ToString('s'); Last = $last.Time.ToString('s'); TypicalGapMinutes = $gapMin; AvgMinutes = $avgMin; AtNight = $night
                                 Times = @($selfWakes | ForEach-Object { $_.Time.ToString('s') }) }
 }
@@ -1037,7 +1067,7 @@ if ($standbyMW -ne $null) {
             else { Add-Finding 'ELEVATED' 'Standby' "$msg This is above normal: something is waking the laptop or keeping it awake during sleep. $more" }
         }
         'HIGH'     {
-            if ($ss -and $ss.StandbyPatterns) { Add-Finding 'HIGH' 'Standby' "$msg This is high, which explains a battery that runs down with the lid closed. It is not a battery problem. The other standby findings show where it comes from." }
+            if ($ss -and $ss.StandbyPatterns) { Add-Finding 'HIGH' 'Standby' "$msg This is high, which explains a battery that runs down in standby, while nobody uses it. It is not a battery problem. The other standby findings show where it comes from." }
             else { Add-Finding 'HIGH' 'Standby' "$msg This is high: the laptop is not really sleeping, which explains a battery that is 'empty overnight'. This is a software or configuration problem, not a battery problem. $more" }
         }
     }
@@ -1050,7 +1080,7 @@ if ($standbyMW -ne $null) {
 # ---------------------------------------------------------------------------------------------
 $powerLevel = Max-Level @($activeLevel, $standbyLevel)
 if ($ss -and $ss.AvgHwDrips -ne $null -and $system.Standby -like 'Modern*' -and $ss.AvgHwDrips -lt $Config.DripsLowPct) { $powerLevel = Max-Level @($powerLevel, 'ELEVATED') }
-if ($selfWakePattern) { $powerLevel = Max-Level @($powerLevel, 'ELEVATED') }   # waking itself up drains the battery while nobody uses it
+if ($selfWakePattern -and -not $loopStopped) { $powerLevel = Max-Level @($powerLevel, 'ELEVATED') }   # waking itself up drains the battery while nobody uses it
 $powerBad   = $powerLevel -in 'ELEVATED', 'HIGH'
 $wearShare  = $(if ($runtime -and $runtime.WearSharePct -ne $null) { $runtime.WearSharePct } else { $null })
 
@@ -1078,7 +1108,7 @@ switch ($batteryLevel) {
             $standbyBad = ($standbyLevel -in 'ELEVATED', 'HIGH') -or ($ss -and $ss.AvgHwDrips -ne $null -and $system.Standby -like 'Modern*' -and $ss.AvgHwDrips -lt $Config.DripsLowPct)
             $cause = $(if ($activeBad -and $standbyBad) { 'The laptop uses too much power, both while in use and while asleep (standby). This is caused by software, background processes or settings.' }
                        elseif ($activeBad) { 'The laptop uses more power than normal while in use. This is caused by software, background processes or settings.' }
-                       else { 'The laptop loses too much charge while asleep (standby): devices or software keep it awake. This explains a battery that runs down with the lid closed.' })
+                       else { 'The laptop loses too much charge while asleep (standby): devices or software keep it awake. This explains a battery that runs down in standby, while nobody uses it.' })
             $newBattery = ' A new battery would not solve it.'
             # With a sleep study, name the standby pattern that accounts for most of the time
             if (-not $activeBad -and $ss -and $ss.StandbyPatterns) {
@@ -1090,11 +1120,11 @@ switch ($batteryLevel) {
                         'Asleep' { $newBattery = ' The battery capacity does not justify a replacement. If the drain stays high after firmware and driver updates and with nothing connected, the battery may be losing charge on its own.'
                                    'The laptop loses too much charge while asleep (standby), even when it sleeps properly. That points to firmware, drivers, a connected accessory or the battery itself, not to an app.' }
                         'HwOnly' { 'The laptop loses too much charge while asleep (standby), because the hardware does not reach its deepest sleep state. That points to a driver, firmware or a connected device, not to an app.' }
-                        default  { 'The laptop loses too much charge while asleep (standby): devices or software keep it awake. This explains a battery that runs down with the lid closed.' }
+                        default  { 'The laptop loses too much charge while asleep (standby): devices or software keep it awake. This explains a battery that runs down in standby, while nobody uses it.' }
                     }
                 }
             }
-            if ($selfWakePattern) {
+            if ($selfWakePattern -and -not $loopStopped) {
                 $wakeCause = 'The laptop keeps waking itself up from standby, so the battery runs down while nobody is using it. This is caused by a setting, a device or software.'
                 if (-not $activeBad -and -not $standbyBad) { $cause = $wakeCause } else { $cause += ' It also keeps waking itself up from standby.' }
             }
@@ -1163,6 +1193,7 @@ function Get-ShortFinding($f) {
         if ($t -like 'Windows recorded * unexpected shutdown*' -and $l -ne 'INFO') { return "The laptop switched off unexpectedly $suddenOff time(s)." }
         return $null
     }
+    if ($f.Area -eq 'Wake-ups' -and $t -like '*The wake-ups have stopped*') { return 'Was waking itself up from standby, but this has stopped: it now hibernates as it should.' }
     if ($l -notin 'HIGH', 'ELEVATED') { return $null }
     if ($f.Area -eq 'Consumption') {
         if ($t -like 'In use on battery*') { return $(if ($l -eq 'HIGH') { "Uses a lot of power while in use ({0:N0} W)." -f $activeW } else { "Uses more power than normal while in use ({0:N0} W)." -f $activeW }) }
@@ -1171,7 +1202,7 @@ function Get-ShortFinding($f) {
     if ($f.Area -eq 'Standby') {
         if ($t -like 'The main thing keeping*' -and $t -match "is '([^']+)'") { $n = $Matches[1] -replace '\s*\(.*$', ''; return "'$n' keeps the laptop awake in standby." }
         if ($t -like '*slept properly (hardware in deep sleep), but*') { return 'Loses charge while asleep: update firmware and drivers, unplug accessories.' }
-        if ($t -like 'In standby on battery*') { return ("Loses too much charge with the lid closed (about {0:N0}% a day)." -f ([math]::Min(100.0, $standbyPctH * 24))) }
+        if ($t -like 'In standby on battery*') { return ("Loses too much charge in standby (about {0:N0}% a day)." -f ([math]::Min(100.0, $standbyPctH * 24))) }
         if ($t -like '*kept the laptop awake*') { return 'Software or a device keeps the laptop awake in standby.' }
     }
     if ($f.Area -eq 'Wake-ups') {
@@ -1191,7 +1222,7 @@ foreach ($f in @($findings | Sort-Object { $rank[$_.Level] })) {
 # Keep the battery line, plus the most important other points
 # Merge points that say the same thing
 if (@($basicPoints | Where-Object { $_.Text -like "'*' keeps the laptop awake*" }).Count) { $basicPoints = @($basicPoints | Where-Object { $_.Text -notlike 'Software or a device keeps*' -and $_.Text -notlike 'Does not get into deep sleep*' }) }
-$lidPoint = @($basicPoints | Where-Object { $_.Text -like 'Loses too much charge with the lid closed*' })[0]
+$lidPoint = @($basicPoints | Where-Object { $_.Text -like 'Loses too much charge in standby*' })[0]
 if ($lidPoint -and @($basicPoints | Where-Object { $_.Text -like 'Loses charge while asleep*' }).Count) {
     $lidPoint.Text = $lidPoint.Text.TrimEnd('.') + ': update firmware and drivers, unplug accessories.'
     $basicPoints = @($basicPoints | Where-Object { $_.Text -notlike 'Loses charge while asleep*' })
@@ -1204,6 +1235,7 @@ $batPoint = @($basicPoints | Where-Object { $_.Text -like 'Battery*' })[0]
 $others = @($basicPoints | Where-Object { $_ -ne $batPoint } | Select-Object -First 3)
 $basicPoints = @(@($batPoint) + $others | Where-Object { $_ } | Sort-Object { $rank[$_.Level] })
 
+if ($loopStopped) { $summary += " It was waking itself up from standby until $($loopStopped.Time.ToString('d MMM', [Globalization.CultureInfo]::InvariantCulture)), but that has stopped: it now hibernates as it should." }
 $safeName = ($system.Computer -replace '[^\w\-]', '_')
 $resultId = "BatteryCheck-$safeName-$stamp"
 $rawDirFinal = $(if ($BatteryReportXml -like "$workDir*") { Split-Path $workDir -Leaf } else { Split-Path (Split-Path (Resolve-Path $BatteryReportXml).Path -Parent) -Leaf })
